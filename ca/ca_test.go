@@ -40,7 +40,7 @@ func TestGenerateRootCertificate(t *testing.T) {
 		Province:           []string{"北京市"},                // 省份
 		Locality:           []string{"东城区"},                // 城市
 		Organization:       []string{"张三"},                 // 证书持有者组织名称
-		OrganizationalUnit: []string{"110101199008087218"}, // 证书持有者组织唯一标识
+		OrganizationalUnit: []string{"110101199003070000"}, // 证书持有者组织唯一标识
 		CommonName:         "Joash",                        // 证书持有者通用名，需保持唯一，否则验证会失败
 	}
 	csr, err = GenerateRequest(priKey, subject)
