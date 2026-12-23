@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -207,9 +208,10 @@ func AddImageAttachments(pdf *gopdf.GoPdf, attachments []*pb.ImageAttachment, al
 	return
 }
 
-// FillForm 填充PDF表单
-func FillForm(pdf *gopdf.GoPdf, fields map[string]model.TemplateField, values map[string]*pb.ContractFormField) (err error) {
+// FillForm 填充 PDF 表单并返回排版后仍然超宽的字段及其实际宽度
+func FillForm(pdf *gopdf.GoPdf, fields map[string]model.TemplateField, values map[string]*pb.ContractFormField) (overflow map[string]float64, err error) {
 	size := gopdf.PageSizeA4
+	overflow = make(map[string]float64)
 
 	// 填充字段
 	for k, v := range values {
@@ -227,19 +229,21 @@ func FillForm(pdf *gopdf.GoPdf, fields map[string]model.TemplateField, values ma
 		}
 
 		rect := c.Rectangle
-		x := rect.LeftBottom.X
-		y := size.H - rect.RightTop.Y
-
 		switch val := v.Value.(type) {
 		case *pb.ContractFormField_Text:
-			var w float64
-			w, err = pdf.MeasureTextWidth(val.Text)
-			if err != nil {
-				return
+			var width float64
+			width, err = fillFormText(
+				pdf,
+				k,
+				rect,
+				val.Text,
+			)
+			if width > rect.Width() {
+				overflow[k] = width
 			}
-			pdf.SetXY(x, y)
-			err = pdf.CellWithOption(&gopdf.Rect{W: w, H: rect.Height()}, val.Text, gopdf.CellOption{Align: gopdf.Left | gopdf.Middle})
 		case *pb.ContractFormField_Checkbox:
+			x := rect.LeftBottom.X
+			y := size.H - rect.RightTop.Y
 			err = pdf.ImageFrom(g.GetCheckImage(), x, y, &gopdf.Rect{W: rect.Width(), H: rect.Height()})
 		}
 		if err != nil {
@@ -247,6 +251,100 @@ func FillForm(pdf *gopdf.GoPdf, fields map[string]model.TemplateField, values ma
 			return
 		}
 	}
+	return
+}
+
+// fillFormText 按控件宽度排版户籍地址和紧急联系人，其他字段保持默认字号
+func fillFormText(
+	pdf *gopdf.GoPdf,
+	key string,
+	rect *model.TemplateRectangle,
+	text string,
+) (width float64, err error) {
+	const minSize = 6.0
+	width, err = pdf.MeasureTextWidth(text)
+	if err != nil {
+		return
+	}
+	lines := []string{text}
+	if (key == "address" || key == "riderContact") && width > rect.Width() && rect.Width() > 0 {
+		fontSize := edocseal.DefaultFontSize * rect.Width() / width
+		// 单行放不下时按两行排版，每行留出 1 磅间距
+		if fontSize < minSize && rect.Height() >= 2*(minSize+1) {
+			lines, width, err = splitFormText(
+				pdf,
+				text,
+				width,
+				edocseal.DefaultFontSize*rect.Width()/minSize,
+			)
+			if err != nil {
+				return
+			}
+			fontSize = min(rect.Height()/2-1, edocseal.DefaultFontSize*rect.Width()/width)
+		}
+
+		// 字号向下取到 0.1 磅，避免四舍五入后越过控件右边界
+		fontSize = max(minSize, min(edocseal.DefaultFontSize, math.Floor(fontSize*10)/10))
+		err = pdf.SetFontSize(fontSize)
+		if err != nil {
+			return
+		}
+		defer func() {
+			if resetErr := pdf.SetFontSize(edocseal.DefaultFontSize); err == nil {
+				err = resetErr
+			}
+		}()
+		width = width * fontSize / edocseal.DefaultFontSize
+	}
+
+	lineHeight := rect.Height() / float64(len(lines))
+	for i, line := range lines {
+		pdf.SetXY(rect.LeftBottom.X, gopdf.PageSizeA4.H-rect.RightTop.Y+float64(i)*lineHeight)
+		err = pdf.CellWithOption(&gopdf.Rect{W: rect.Width(), H: lineHeight}, line, gopdf.CellOption{Align: gopdf.Left | gopdf.Middle})
+		if err != nil {
+			return
+		}
+	}
+	return
+}
+
+// splitFormText 优先在联系电话前分行，否则按字宽平分，不截断中文字符
+func splitFormText(
+	pdf *gopdf.GoPdf,
+	text string,
+	width float64,
+	limit float64,
+) (lines []string, widest float64, err error) {
+	var prefix float64
+	if index := strings.LastIndex(text, " - "); index > 0 {
+		cut := index + len(" - ")
+		prefix, err = pdf.MeasureTextWidth(text[:cut])
+		if err != nil {
+			return
+		}
+		widest = max(prefix, width-prefix)
+		if widest <= limit {
+			lines = []string{text[:cut], text[cut:]}
+			return
+		}
+	}
+
+	prefix = 0
+	for index, char := range text {
+		var advance float64
+		advance, err = pdf.MeasureTextWidth(string(char))
+		if err != nil {
+			return
+		}
+		if index > 0 && 2*prefix+advance > width {
+			lines = []string{text[:index], text[index:]}
+			widest = max(prefix, width-prefix)
+			return
+		}
+		prefix += advance
+	}
+	lines = []string{text}
+	widest = width
 	return
 }
 
@@ -308,7 +406,7 @@ func CreateDocument(req *pb.ContractServiceCreateRequest, upload bool) (doc *ent
 	// 创建PDF
 	var b []byte
 	b, err = creator.CreatePDF(paths.UnSigned, tmpl.Content(), func(pdf *gopdf.GoPdf) error {
-		err = FillForm(pdf, tmpl.Fields, req.Values)
+		_, err = FillForm(pdf, tmpl.Fields, req.Values)
 		if err != nil {
 			return err
 		}
